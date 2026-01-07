@@ -1,0 +1,315 @@
+---
+title: "Polar SSANOVA for ultrasound tongue imaging data"
+author: "Bowei SHAO"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Ultrasound data processing with polar SSANOVA
+
+This R Markdown script demonstrates the application of polar SSANOVA for processing ultrasound tongue imaging data. The resulting output is visualized using the Plotly package.
+
+Examples of the visualizations can be found in the publication: 
+
+Shao, B., & Ridouane, R. (2023). On the nature of apical vowel in Jixi-Hui Chinese: Acoustic and articulatory data. Journal of the International Phonetic Association, 53(3), 977-1002.
+
+# Necessary packages
+```{r, echo=FALSE}
+library(tidyverse)
+library(grid)
+library(gridExtra)
+
+library(gss) # ssanova
+
+library(NISTunits) # unit conversions
+
+library(plotly) # visualisation
+
+library(htmlwidgets) # generate a html file for the final figure
+library(webshot) # save the final figure as pdf
+
+library(RColorBrewer)
+```
+
+# Data input
+The .txt files are AAA exports containing polar coordinate data. The notation used is as follows: F1 denotes female speaker 1; z represents the apical vowel; s indicates the onset consonant s; and i, o, u, a correspond to oral vowels; pal = palatal trace. 
+
+**It is important to note that the decimal separator in these .txt files follows the international convention, using a point "." rather than the French decimal point ",". If a Windows computer with the default language set to French is used, please adjust the decimal separator accordingly by setting dec = ",". It is also possible to set the decimal point in AAA when exporting the .txt files.**
+
+```{r pressure}
+# The example here shows only one speaker (F1). 
+
+# 1. Define the base path
+
+data_path <- "/Users/Bowei/OneDrive/these/record_ultrasound/Data_F1/"
+
+# 2. Define the phonemes to load
+
+phonemes <- c("z", "s", "i", "o", "u", "a")
+
+# 3. Load and combine all polar files into one dataframe
+
+f1_polar_data <- tibble(phoneme = phonemes) %>%
+  mutate(
+    file_path = file.path(data_path, paste0("F1_", phoneme, "_polar.txt")),
+    data = map(file_path, ~ read_table(
+      .x,
+      col_names = FALSE,
+      na = "*",
+      # 'cc' = first 2 cols character, .default = 'd' (double/numeric) for the rest
+      col_types = cols(.default = col_double(), X1 = col_character(), X2 = col_character())
+    ))
+  ) %>%
+  select(-file_path) %>%
+  unnest(data)
+
+# 4. Load the Palate file separately (since it has a different structure)
+
+f1_pal <- read_table(
+  file.path(data_path, "F1-pal.txt"),
+  col_names = FALSE,
+  na = "*",
+  col_types = cols(.default = col_double()) # All columns numeric
+)
+
+# Check the result
+print(f1_polar_data)
+```
+
+# Data cleaning and preparing
+
+```{r}
+
+# from column 4 to column 45: radius
+# from column 46 to column 87: radiant
+# in my notation, r = radius, rad = radiant, theta is calculated from rad. 
+
+# 1. The file is renamed to facilitate working with a single filename from this point onward, due to multiple speakers.
+
+v_polar <- f1_polar_data 
+
+# 2. Prepare Column Names for Pivoting
+# Column 4-45 are Radius and 46-87 are Radians (42 points each)
+# We rename them to "r_1", "r_2"... and "rad_1", "rad_2"...
+# This structure allows pivot_longer to recognize them as pairs.
+
+num_points <- 42
+names(v_polar)[4:45]  <- paste0("r_", 1:num_points)
+names(v_polar)[46:87] <- paste0("rad_", 1:num_points)
+
+# 3. Reshape and Process
+
+v_melt <- v_polar %>%
+  # Rename metadata columns for clarity
+  rename(label = phoneme) %>%
+  select(-X1, -X2) %>% # Remove these columns not needed
+  
+  # Pivot Longer
+  # ".value" tells tidyr: "Use the prefix (r or rad) as the new column name"
+  pivot_longer(
+    cols = matches("^(r|rad)_"), 
+    names_to = c(".value", "point_index"), 
+    names_sep = "_"
+  ) %>%
+  
+  # Calculate Theta and Extract Phone
+  mutate(
+    # Convert radians to degrees manually to avoid extra package dependency.
+    # You can also use library(NISTunits) instead. 
+    theta = (rad * 180) / pi, 
+    
+    # Extract the first letter for the phone. 
+    # This additional step is necessary because the [ʉ] vowel was labeled as [o] in the .txt file; for visualization purposes, it is required to convert [o] back to [ʉ]. If this issue does not apply to your data, please ignore this step and the following step.
+    first_char = str_sub(label, 1, 1),
+    
+    # Map the characters to your specific symbols
+    phone = case_when(
+      first_char == "o" ~ "ʉ",
+      first_char == "i" ~ "i",
+      first_char == "u" ~ "u",
+      first_char == "a" ~ "a",
+      first_char == "s" ~ "s",
+      first_char == "z" ~ "z",
+      TRUE ~ NA_character_ # Good practice to handle unexpected cases
+    ),
+    
+    phone = as.factor(phone)
+  ) %>%
+  # Clean up helper columns
+  select(-first_char)
+
+# Check the result
+glimpse(v_melt)
+```
+
+# SSANOVA model
+
+```{r}
+# 1. Fit the SSANOVA model
+# Using 'phone * theta' is a shorthand for 'phone + theta + phone:theta
+# Please note that a more recent version of gss allows mixed modoling, although I have never tried but it could be useful in certain cases. 
+tongue_model_v <- ssanova(r ~ phone * theta, 
+                          data = v_melt, 
+                          alpha = 1.4) # the alpha level could be ajusted
+# summary(tongue.model.v)
+
+# 2. Create the prediction grid
+
+grid_v <- expand.grid(theta = seq(-27, +33, length = 1000), ###### IMPORTANT, see note ###### 
+                      phone = c("i","u","a","ʉ","s","z"))
+
+###### IMPORTANT ###### 
+# For each speaker, utilize only the visible portion of the tongue surface in the analysis.
+# When exporting polar coordinates from AAA, carefully consider the confidence threshold to ensure data reliability.
+# Do not use the entire automatically detected tongue surface; restrict the data to the region where the tongue surface is clearly visible.
+# In this data set, only fanlines from -27 to +33 are used, corresponding to the visible tongue surface for this particular speaker. Adjust the fanline range appropriately based on the specific characteristics of each speaker’s data.
+
+# 3. Run Prediction
+
+pred_result <- predict(tongue_model_v, newdata = grid_v, se = TRUE)
+
+# 4. Assign results back to the tidy grid
+
+grid_v <- grid_v %>%
+  mutate(
+    Fit = pred_result$fit,
+    SE  = pred_result$se.fit
+  )
+
+# Check the output
+
+head(grid_v)
+
+```
+
+# Palate trace input and conversion
+
+```{r}
+f1_pal <- f1_pal %>%
+  # Rename columns by position (1st = rad, 2nd = r)
+  set_names(c("rad", "r")) %>%
+  # Calculate theta (converting radians to degrees)
+  mutate(theta = (rad * 180) / pi)
+```
+
+# Visualisation with Plotly
+
+```{r}
+# 1. Define aesthetics
+phone_colors <- c(z="#1A4759", s="#c82b27", a="#377EB8", i="#ea7e82", u="#e19e34", ʉ="#178b76")
+# Note: Plotly standard dash names are "solid", "dot", "dash", "longdash", "dashdot"
+phone_lines  <- c(z="solid", s="dot", a="longdash", i="longdash", u="longdash", ʉ="longdash")
+
+# 2. Initialize the plot
+# Here I do it layer by layer, but you could also use %>% if you want to combine all steps together. 
+
+fig <- plot_ly(
+  type = 'scatterpolar',
+  mode = 'lines'
+)
+
+# --- Main Fit Lines, which are the tongue surfaces ---
+
+fig <- fig %>%
+  add_trace(
+    data = grid_v,
+    r =  grid_v$Fit,
+    theta = grid_v$theta,
+    color = ~phone, colors = phone_colors,
+    linetype = ~phone, linetypes = phone_lines,
+    line = list(width=2.5)
+  )
+
+# --- Lower Confidence Interval ---
+
+fig <- fig %>%
+  add_trace(data = grid_v,
+            r = grid_v$Fit - 1.96 * grid_v$SE, 
+            theta = grid_v$theta,
+            color = ~phone, colors = phone_colors,
+            linetype = ~phone, linetypes = phone_lines,
+            line = list(width=1),
+            showlegend = FALSE)
+
+# --- Upper Confidence Interval ---
+
+fig <- fig %>%
+  add_trace(data = grid_v,
+            r = grid_v$Fit + 1.96 * grid_v$SE, 
+            theta = grid_v$theta,
+            color = ~phone, colors = phone_colors,
+            linetype = ~phone, linetypes = phone_lines,
+            line = list(width=1),
+            showlegend = FALSE)
+
+# --- Palate Trace ---
+
+fig <- fig %>%
+  add_trace(data=f1_pal,
+            r = f1_pal$r,
+            theta = f1_pal$theta,
+            line = list(
+              color = "grey",
+              width = 4,
+              shape = 'spline', 
+              smoothing = 1.3
+              ),
+            showlegend = FALSE
+            ) 
+#fig
+
+# --- Final Layout ---
+
+# need to adapt for each speaker and change the annotations
+fig <- fig %>%
+  layout(polar = list(
+        domain = list(
+            x = c(0,0.9),
+            y = c(0,1)),
+        sector = c(46,134),
+        angularaxis = list(
+            rotation = 90,
+            direction = 'clockwise'),
+        radialaxis = list(
+            visible = T,
+            range = c(0,90))),
+        title = F,
+        font = list(
+            family = 'Times New Roman',
+            size = 22,
+            color = '#000'),
+        showlegend = T,
+        legend = list(title = list(text='<b> Speaker FS1 </b>'),
+                      orientation = 'v',
+                      x=0,
+                      y=0)
+  )
+
+fig
+
+```
+
+# Save the image as a .pdf file
+
+```{r}
+
+# This process should work, but please note that the plotly figure is not a ggplot figure, they are not exchangeable.
+# That is why saving a plotly figure requires extra packages. 
+
+# 1. Install PhantomJS (a headless browser)
+##### run this ONLY ONCE #####
+
+# webshot::install_phantomjs()
+
+# 2. Save the plotly figure as an HTML file first
+saveWidget(fig, "temp_plot.html", selfcontained = FALSE)
+
+# 3. Convert that HTML to a Vector PDF
+# 'delay' ensures the plot has time to render before saving
+webshot("temp_plot.html", file = "F1-all-plot.pdf", delay = 1)
+
+```
